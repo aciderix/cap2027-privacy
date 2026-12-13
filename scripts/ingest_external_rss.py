@@ -36,6 +36,14 @@ USER_AGENT = (
 RSS_TIMEOUT_S = 30
 POST_TIMEOUT_S = 120
 PER_SOURCE_DELAY_S = 1.0  # be nice to upstream + edge function
+# HTTP 429 (instance nitter saturée) : une seule nouvelle tentative, après le
+# Retry-After annoncé, borné pour ne pas bloquer le run (30 min entre runs).
+RETRY_AFTER_DEFAULT_S = 15.0
+RETRY_AFTER_MAX_S = 60.0
+# Attente cumulée maximale sur un run (timeout du job : 15 min) ; au-delà, un
+# 429 est un échec immédiat.
+RETRY_BUDGET_S = 180.0
+_retry_budget_left = RETRY_BUDGET_S
 RSS_MAX_BYTES = 10 * 1024 * 1024  # 10 MB hard cap — reject unexpectedly large bodies
 
 _PRIVATE_IP_PREFIXES = ("127.", "10.", "169.254.", "192.168.", "::1", "fc", "fd")
@@ -104,6 +112,35 @@ def fetch_rss(rss_url: str) -> bytes:
     if len(data) > RSS_MAX_BYTES:
         raise ValueError(f"RSS body exceeds {RSS_MAX_BYTES // 1024 // 1024} MB limit")
     return data
+
+
+def retry_after_seconds(e: urllib.error.HTTPError) -> float:
+    """Délai demandé par un 429 (Retry-After en secondes), borné."""
+    raw = (e.headers.get("Retry-After") if e.headers else None) or ""
+    try:
+        delay = float(raw)
+    except ValueError:
+        delay = RETRY_AFTER_DEFAULT_S  # absent ou date HTTP : délai par défaut
+    return min(max(delay, 0.0), RETRY_AFTER_MAX_S)
+
+
+def fetch_with_retry(rss_url: str) -> bytes:
+    """fetch_rss, avec une nouvelle tentative après un HTTP 429, dans la
+    limite de RETRY_BUDGET_S d'attente cumulée sur le run."""
+    global _retry_budget_left
+    try:
+        return fetch_rss(rss_url)
+    except urllib.error.HTTPError as e:
+        if e.code != 429:
+            raise
+        delay = retry_after_seconds(e)
+        if delay > _retry_budget_left:
+            print("    HTTP 429 — budget d'attente épuisé, pas de nouvelle tentative")
+            raise
+        _retry_budget_left -= delay
+        print(f"    HTTP 429 — nouvelle tentative dans {delay:.0f} s")
+        time.sleep(delay)
+        return fetch_rss(rss_url)
 
 
 def feed_urls(src: dict[str, Any]) -> list[str]:
@@ -180,7 +217,11 @@ def main() -> int:
 
     print(f"Sources to fetch: {len(sources)}")
     summary: list[dict[str, Any]] = []
-    for src in sources:
+    for index, src in enumerate(sources):
+        # Pause entre sources quel que soit le résultat (à blanc, échec…) :
+        # enchaîner les requêtes vaut des 429 à l'instance nitter.
+        if index:
+            time.sleep(PER_SOURCE_DELAY_S)
         slug = src["slug"]
         print(f"\n=== {slug} ({src.get('name')}) ===")
         xml = None
@@ -188,7 +229,7 @@ def main() -> int:
         for rss_url in feed_urls(src):
             print(f"  GET {rss_url}")
             try:
-                data = fetch_rss(rss_url)
+                data = fetch_with_retry(rss_url)
             except urllib.error.HTTPError as e:
                 errors.append(f"{rss_url}: HTTP {e.code}")
                 print(f"    FETCH FAIL: HTTP {e.code}")
@@ -222,8 +263,6 @@ def main() -> int:
         except Exception as e:
             print(f"  POST FAIL: {e}")
             summary.append({"slug": slug, "post_error": str(e)})
-
-        time.sleep(PER_SOURCE_DELAY_S)
 
     print("\n=== Summary ===")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
