@@ -3,7 +3,6 @@
 Exécution : python -m unittest discover -s scripts -p 'test_demos_kratos_*.py'
 """
 import contextlib
-import copy
 import io
 import json
 import os
@@ -50,6 +49,26 @@ def match_v1():
     return doc
 
 
+def programmes_v2():
+    doc = programmes_v1()
+    doc["meta"]["version"] = 2
+    for c in doc["candidates"]:
+        del c["photoUrl"]
+    return doc
+
+
+def match_v2():
+    doc = match_v1()
+    doc["meta"]["version"] = 2
+    for c in doc["candidates"]:
+        del c["photoUrl"]
+    doc["statements"][0]["explanation"] = {"agree": SECRET_TEXT, "disagree": SECRET_TEXT}
+    # Comme dans l'export réel : clé présente partout, objet ou null.
+    for st in doc["statements"][1:]:
+        st["explanation"] = None
+    return doc
+
+
 class CheckTests(unittest.TestCase):
     def test_v1_fixtures_are_valid(self):
         # Les fixtures doivent passer le contrôle existant : sinon les tests
@@ -57,10 +76,24 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(checker.check("programmes", programmes_v1()), [])
         self.assertEqual(checker.check("match", match_v1()), [])
 
-    def test_other_version_rejected(self):
-        doc = programmes_v1()
-        doc["meta"]["version"] = 2
-        self.assertEqual(checker.check("programmes", doc), ["version 2 non supportée (attendu 1)"])
+    def test_v2_accepted(self):
+        # Format v2 (exports depuis le 02/12/2026) : photoUrl retiré,
+        # explanation ajouté (objet ou null) au fichier match.
+        prog, match = programmes_v2(), match_v2()
+        self.assertEqual(checker.check("programmes", prog), [])
+        self.assertEqual(checker.check("match", match), [])
+
+    def test_other_versions_rejected(self):
+        for version in (3, 0, None, "1", True, 2.0, [1]):
+            doc = programmes_v1()
+            doc["meta"]["version"] = version
+            self.assertEqual(checker.check("programmes", doc),
+                             [f"version {version!r} non supportée (attendu 1 ou 2)"], version)
+
+    def test_explanation_must_be_object_or_null(self):
+        doc = match_v2()
+        doc["statements"][0]["explanation"] = "texte"
+        self.assertEqual(checker.check("match", doc), ["1 affirmations avec explanation qui n'est ni objet ni null"])
 
 
 class SchemaTests(unittest.TestCase):
@@ -72,9 +105,12 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(dict(fields["syntheses[].themeId"].types), {"null": 1, "str": 2})
         self.assertEqual(fields["meta.version"].min, 1)
 
-    def test_v1_has_no_gap(self):
-        for kind, doc in (("programmes", programmes_v1()), ("match", match_v1())):
-            self.assertEqual(checker.compare_to_v1(kind, checker.collect_schema(doc)),
+    def test_v1_and_v2_have_no_gap(self):
+        # photoUrl (v1) et explanation (v2) sont facultatifs : leur absence
+        # n'est pas un écart.
+        for kind, doc in (("programmes", programmes_v1()), ("match", match_v1()),
+                          ("programmes", programmes_v2()), ("match", match_v2())):
+            self.assertEqual(checker.compare_to_import(kind, checker.collect_schema(doc)),
                              ["  aucun écart avec les champs lus par dk_import"])
 
     def test_gaps_are_reported(self):
@@ -85,7 +121,7 @@ class SchemaTests(unittest.TestCase):
         doc["sources"] = []
         doc["meta"]["schemaUrl"] = "https://x"
         del doc["affinities"]
-        out = "\n".join(checker.compare_to_v1("programmes", checker.collect_schema(doc)))
+        out = "\n".join(checker.compare_to_import("programmes", checker.collect_schema(doc)))
         self.assertIn("measures[] : absents candidateId", out)
         self.assertIn("measures[] : partiels exactQuote (3/4)", out)
         self.assertIn("measures[] : nouveaux candidateIds", out)
@@ -97,7 +133,7 @@ class SchemaTests(unittest.TestCase):
         doc = match_v1()
         for s in doc["statements"]:
             s["theme"] = {"id": "t0"}
-        out = "\n".join(checker.compare_to_v1("match", checker.collect_schema(doc)))
+        out = "\n".join(checker.compare_to_import("match", checker.collect_schema(doc)))
         self.assertIn("statements[].theme : absents slug, label", out)
 
     def test_only_short_repeated_values_are_shown(self):
@@ -145,18 +181,23 @@ class RunSchemaTests(unittest.TestCase):
 
     def test_walks_back_to_supported_version_without_import(self):
         with tempfile.TemporaryDirectory() as d:
-            v1, v2 = programmes_v1(), copy.deepcopy(programmes_v1())
-            v2["meta"]["version"] = 2
-            self.write(d, "demos-kratos-programmes-2026-11-11T14-14-21Z.json", v1)
-            self.write(d, "demos-kratos-programmes-2026-12-02T10-28-14Z.json", v2)
-            self.write(d, "demos-kratos-programmes-2026-12-10T14-11-00Z.json", v2)
-            self.write(d, "demos-kratos-match-2026-12-10T14-11-00Z.json", match_v1())
+            v3 = programmes_v2()
+            v3["meta"]["version"] = 3
+            self.write(d, "demos-kratos-programmes-2026-11-11T14-14-21Z.json", programmes_v1())
+            self.write(d, "demos-kratos-programmes-2026-12-01T00-00-00Z.json", programmes_v2())
+            self.write(d, "demos-kratos-programmes-2026-12-02T10-28-14Z.json", v3)
+            self.write(d, "demos-kratos-programmes-2026-12-10T14-11-00Z.json", v3)
+            self.write(d, "demos-kratos-match-2026-12-10T14-11-00Z.json", match_v2())
             status, out = self.run_main(d)
         self.assertEqual(status, 0)
         self.assertIn("demos-kratos-programmes-2026-12-10T14-11-00Z.json", out)
         # Même version que le plus récent : pas répété.
         self.assertNotIn("demos-kratos-programmes-2026-12-02T10-28-14Z.json", out)
-        self.assertIn("demos-kratos-programmes-2026-11-11T14-14-21Z.json", out)
+        # On remonte jusqu'à la première version supportée (v2), pas au-delà.
+        self.assertIn("demos-kratos-programmes-2026-12-01T00-00-00Z.json", out)
+        self.assertNotIn("demos-kratos-programmes-2026-11-11T14-14-21Z.json", out)
+        # Le dernier match est déjà supporté : un seul fichier décrit.
+        self.assertEqual(out.count("[match]"), 1)
         self.assertNotIn(SECRET_TEXT, out)
 
     def test_missing_kind_fails(self):
@@ -169,11 +210,11 @@ class RunSchemaTests(unittest.TestCase):
     def test_reports_when_supported_version_not_found(self):
         with tempfile.TemporaryDirectory() as d:
             doc = match_v1()
-            doc["meta"]["version"] = 2
+            doc["meta"]["version"] = [3]  # non hachable : ne doit pas planter
             self.write(d, "demos-kratos-match-2026-12-10T14-11-00Z.json", doc)
             self.write(d, "demos-kratos-programmes-2026-11-11T14-14-21Z.json", programmes_v1())
             _, out = self.run_main(d)
-        self.assertIn("[match] aucun fichier en version 1", out)
+        self.assertIn("[match] aucun fichier en version supportée", out)
 
 
 class FtpDownloadTests(unittest.TestCase):

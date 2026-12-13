@@ -58,7 +58,11 @@ KINDS = {
     "programmes": ("demos-kratos-programmes-", "demos-kratos/programmes"),
     "match": ("demos-kratos-match-", "demos-kratos/match"),
 }
-SUPPORTED_VERSION = 1
+# Versions du format acceptées, ici comme dans la RPC dk_import. v2 (exports
+# depuis le 02/12/2026) : candidates[].photoUrl retiré, statements[].explanation
+# ajouté au fichier match. Une autre version fait échouer le run : lancer le
+# mode structure (--schema) pour voir ce qui a changé.
+SUPPORTED_VERSIONS = (1, 2)
 MAX_BYTES = 100 * 1024 * 1024  # garde-fou : l'export programmes fait ~5 Mo
 
 
@@ -162,14 +166,20 @@ def dup_ids(rows: list[dict[str, Any]]) -> int:
     return sum(n - 1 for n in Counter(r.get("id") for r in rows).values() if n > 1)
 
 
+def is_supported_version(version: Any) -> bool:
+    # bool exclu : en Python, True == 1.
+    return isinstance(version, int) and not isinstance(version, bool) and version in SUPPORTED_VERSIONS
+
+
 def check(kind: str, doc: dict[str, Any]) -> list[str]:
     """Liste des problèmes trouvés (vide = export cohérent)."""
     errors: list[str] = []
     meta = doc.get("meta") or {}
     if meta.get("format") != KINDS[kind][1]:
         errors.append(f"format inattendu : {meta.get('format')!r}")
-    if meta.get("version") != SUPPORTED_VERSION:
-        errors.append(f"version {meta.get('version')!r} non supportée (attendu {SUPPORTED_VERSION})")
+    if not is_supported_version(meta.get("version")):
+        errors.append(f"version {meta.get('version')!r} non supportée (attendu "
+                      f"{' ou '.join(map(str, SUPPORTED_VERSIONS))})")
     if not meta.get("contentHash"):
         errors.append("meta.contentHash absent")
     for key, n in (meta.get("counts") or {}).items():
@@ -209,6 +219,10 @@ def check(kind: str, doc: dict[str, Any]) -> list[str]:
                   or s.get("stance") not in ("FOR", "RATHER_FOR", "RATHER_AGAINST", "AGAINST"))
         if bad:
             errors.append(f"{bad} positions avec référence ou valeur inconnue")
+        bad = sum(1 for s in doc.get("statements", [])
+                  if not (s.get("explanation") is None or isinstance(s["explanation"], dict)))
+        if bad:
+            errors.append(f"{bad} affirmations avec explanation qui n'est ni objet ni null")
     return errors
 
 
@@ -216,11 +230,11 @@ def check(kind: str, doc: dict[str, Any]) -> list[str]:
 #
 # Sert à adapter l'import quand Demos Kratos change de format : décrit la forme
 # des exports (chemins, types, taux de présence) sans en afficher le contenu,
-# et la confronte aux champs que lit la RPC dk_import (format version 1).
+# et la confronte aux champs que lit la RPC dk_import.
 
-# Champs de chaque élément lus par dk_import (version 1). À tenir à jour avec
-# la RPC : c'est la référence de la comparaison.
-V1_FIELDS: dict[str, dict[str, tuple[str, ...]]] = {
+# Champs de chaque élément lus par dk_import. À tenir à jour avec la RPC
+# (migrations du dépôt aciderix/CAP2027) : c'est la référence de la comparaison.
+IMPORT_FIELDS: dict[str, dict[str, tuple[str, ...]]] = {
     "programmes": {
         "themes[]": ("id", "slug", "label", "order", "url"),
         "candidates[]": ("id", "slug", "fullName", "party", "shortBio", "officialSiteUrl",
@@ -233,11 +247,17 @@ V1_FIELDS: dict[str, dict[str, tuple[str, ...]]] = {
                          "commentary", "url"),
     },
     "match": {
-        "statements[]": ("id", "text", "theme", "order"),
+        "statements[]": ("id", "text", "theme", "order", "explanation"),
         "statements[].theme": ("id", "slug", "label"),
         "candidates[]": ("id", "slug", "fullName", "party", "photoUrl", "url"),
         "stances[]": ("statementId", "candidateId", "stance"),
     },
+}
+# Lus s'ils sont là, mais leur absence est normale : photoUrl n'existe plus
+# en v2, explanation n'existait pas en v1.
+OPTIONAL_FIELDS: dict[str, tuple[str, ...]] = {
+    "candidates[]": ("photoUrl",),
+    "statements[]": ("explanation",),
 }
 META_FIELDS = ("format", "version", "generatedAt", "contentHash", "counts")
 
@@ -361,8 +381,8 @@ def describe_schema(fields: dict[str, _Field]) -> list[str]:
     return lines
 
 
-def compare_to_v1(kind: str, fields: dict[str, _Field]) -> list[str]:
-    """Écarts entre l'export et les champs lus par dk_import (version 1)."""
+def compare_to_import(kind: str, fields: dict[str, _Field]) -> list[str]:
+    """Écarts entre l'export et les champs lus par dk_import."""
     out: list[str] = []
     meta = {p.split(".", 1)[1] for p in fields if p.startswith("meta.") and p.count(".") == 1}
     missing = [k for k in META_FIELDS if k not in meta]
@@ -370,7 +390,7 @@ def compare_to_v1(kind: str, fields: dict[str, _Field]) -> list[str]:
         out.append(f"  meta : absents {', '.join(missing)}")
     if meta - set(META_FIELDS):
         out.append(f"  meta : nouveaux {', '.join(sorted(meta - set(META_FIELDS)))}")
-    for obj, used in V1_FIELDS[kind].items():
+    for obj, used in IMPORT_FIELDS[kind].items():
         if obj not in fields:
             out.append(f"  {obj} : ABSENT")
             continue
@@ -379,7 +399,7 @@ def compare_to_v1(kind: str, fields: dict[str, _Field]) -> list[str]:
                    and "[" not in p[len(obj) + 1:]}
         partial = [f"{k} ({fields[f'{obj}.{k}'].present}/{n})" for k in used
                    if k in present and fields[f"{obj}.{k}"].present < n]
-        gone = [k for k in used if k not in present]
+        gone = [k for k in used if k not in present and k not in OPTIONAL_FIELDS.get(obj, ())]
         new = sorted(present - set(used))
         if gone:
             out.append(f"  {obj} : absents {', '.join(gone)}")
@@ -388,7 +408,7 @@ def compare_to_v1(kind: str, fields: dict[str, _Field]) -> list[str]:
         if new:
             out.append(f"  {obj} : nouveaux {', '.join(new)}")
     top = {p.split(".")[0].split("[")[0] for p in fields if p}
-    known = {o.split("[")[0] for o in V1_FIELDS[kind]} | {"meta"}
+    known = {o.split("[")[0] for o in IMPORT_FIELDS[kind]} | {"meta"}
     if top - known:
         out.append(f"  racine : nouveaux {', '.join(sorted(top - known))}")
     return out or ["  aucun écart avec les champs lus par dk_import"]
@@ -405,14 +425,14 @@ def schema_report(kind: str, name: str, raw: bytes) -> tuple[Any, list[str]]:
     fields = collect_schema(doc)
     lines = [f"\n[{kind}] {name} — {len(raw):,} octets — version {version!r}", "  Structure :"]
     lines += describe_schema(fields)
-    lines.append(f"  Comparaison avec les champs lus par dk_import (version {SUPPORTED_VERSION}) :")
-    lines += compare_to_v1(kind, fields)
+    lines.append("  Comparaison avec les champs lus par dk_import :")
+    lines += compare_to_import(kind, fields)
     return version, lines
 
 
 def run_schema(names: list[str], download) -> int:
     """Décrit, pour chaque type, le dernier fichier et le plus récent de chaque
-    version antérieure (en remontant jusqu'à la version supportée)."""
+    version antérieure (en remontant jusqu'à une version supportée)."""
     status = 0
     for kind, (prefix, _) in KINDS.items():
         candidates = sorted((n for n in names if n.startswith(prefix) and n.endswith(".json")), reverse=True)
@@ -420,18 +440,18 @@ def run_schema(names: list[str], download) -> int:
             print(f"\n[{kind}] aucun fichier {prefix}*.json")
             status = 1
             continue
-        seen: set[Any] = set()
+        seen: dict[str, Any] = {}  # repr → version (une version peut ne pas être hachable)
         for name in candidates[:SCHEMA_MAX_FILES]:
             version, lines = schema_report(kind, name, download(name))
-            if version in seen:
+            if repr(version) in seen:
                 continue
-            seen.add(version)
+            seen[repr(version)] = version
             print("\n".join(lines))
-            if version == SUPPORTED_VERSION:
+            if is_supported_version(version):
                 break
         else:
-            if SUPPORTED_VERSION not in seen:
-                print(f"\n[{kind}] aucun fichier en version {SUPPORTED_VERSION} parmi les "
+            if not any(is_supported_version(v) for v in seen.values()):
+                print(f"\n[{kind}] aucun fichier en version supportée parmi les "
                       f"{min(len(candidates), SCHEMA_MAX_FILES)} plus récents")
     return status
 
