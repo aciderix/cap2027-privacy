@@ -8,7 +8,10 @@ name: Demos Kratos — contrôle et import de l'export
 # Chaque export valide et différent du dernier import est importé via la
 # fonction ingest-demos-kratos (RPC dk_import : contrôle du format, puis
 # remplacement complet en une transaction ; un export refusé ne change rien et
-# fait échouer le run). « Run workflow » avec « à blanc » : contrôle seul.
+# fait échouer le run). « Run workflow » avec « à blanc » : contrôle seul ;
+# avec « structure » : description de la forme des exports (clés, types, taux
+# de présence) comparée aux champs lus par dk_import, pour adapter l'import à
+# un nouveau format. Rien n'est importé dans ces deux modes.
 #
 # Dépôt public : le script n'affiche que noms de fichiers, dates, empreintes
 # et compteurs. Les identifiants FTP restent dans les secrets.
@@ -20,6 +23,10 @@ on:
     inputs:
       dry_run:
         description: "À blanc : contrôler sans importer"
+        type: boolean
+        default: false
+      schema:
+        description: "Structure : décrire la forme des exports, sans contrôle ni import"
         type: boolean
         default: false
 
@@ -44,6 +51,10 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Tests (sans réseau)
+        working-directory: scripts
+        run: python -m unittest discover -s . -p 'test_demos_kratos_*.py'
+
       - name: Check and import
         env:
           DK_FTP_HOST: ${{ secrets.DK_FTP_HOST }}
@@ -56,4 +67,5 @@ jobs:
           INGEST_FROM_XML_TOKEN: ${{ secrets.INGEST_FROM_XML_TOKEN }}
           # Passage planifié : inputs.dry_run est vide, donc import.
           DK_IMPORT: ${{ inputs.dry_run && '0' || '1' }}
+          DK_SCHEMA: ${{ inputs.schema && '1' || '0' }}
         run: python scripts/demos_kratos_check.py

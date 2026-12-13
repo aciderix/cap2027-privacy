@@ -25,8 +25,15 @@ Env :
 
 Test sans FTP :  python3 demos_kratos_check.py --local-dir <dossier des JSON>
 
+Changement de format : `--schema` (ou DK_SCHEMA=1) décrit la structure du
+dernier export de chaque type et du plus récent de chaque version antérieure
+(chemins, types, taux de présence, valeurs des seules énumérations courtes)
+et la compare aux champs lus par dk_import. Rien n'est importé.
+
 Les logs du dépôt étant publics, on n'affiche que noms de fichiers, tailles,
-dates, empreintes et compteurs, jamais le contenu ni les identifiants FTP.
+dates, empreintes et compteurs (en mode structure, en plus, les valeurs des
+seules énumérations courtes : stance, scope…), jamais le texte des exports ni
+les identifiants FTP.
 
 Code retour : 0 export valide, 1 export absent ou invalide, 2 configuration.
 """
@@ -90,7 +97,7 @@ def ftp_tls_context() -> ssl.SSLContext:
     context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
     return context
 
-def fetch_ftp(directory: str | None) -> tuple[list[str], dict[str, bytes]]:
+def ftp_connect(directory: str | None) -> ftplib.FTP_TLS:
     # strip() : un espace ou un retour à la ligne collé avec le secret suffit à
     # faire refuser la connexion.
     host, user, password = ((os.environ.get(k) or "").strip() for k in ("DK_FTP_HOST", "DK_FTP_USER", "DK_FTP_PASSWORD"))
@@ -109,21 +116,33 @@ def fetch_ftp(directory: str | None) -> tuple[list[str], dict[str, bytes]]:
     ftp.prot_p()
     if directory:
         ftp.cwd(directory)
-    names = [n.rsplit("/", 1)[-1] for n in ftp.nlst()]
+    return ftp
+
+
+def ftp_list(ftp: ftplib.FTP_TLS) -> list[str]:
+    return [n.rsplit("/", 1)[-1] for n in ftp.nlst()]
+
+
+def ftp_download(ftp: ftplib.FTP_TLS, name: str) -> bytes:
+    buf = io.BytesIO()
+
+    def sink(chunk: bytes) -> None:
+        if buf.tell() + len(chunk) > MAX_BYTES:
+            raise ValueError(f"{name} dépasse {MAX_BYTES // 1024 // 1024} Mo")
+        buf.write(chunk)
+
+    ftp.retrbinary(f"RETR {name}", sink)
+    return buf.getvalue()
+
+
+def fetch_ftp(directory: str | None) -> tuple[list[str], dict[str, bytes]]:
+    ftp = ftp_connect(directory)
+    names = ftp_list(ftp)
     files: dict[str, bytes] = {}
     for prefix, _ in KINDS.values():
         name = latest(names, prefix)
-        if not name:
-            continue
-        buf = io.BytesIO()
-
-        def sink(chunk: bytes, buf=buf) -> None:
-            if buf.tell() + len(chunk) > MAX_BYTES:
-                raise ValueError(f"{name} dépasse {MAX_BYTES // 1024 // 1024} Mo")
-            buf.write(chunk)
-
-        ftp.retrbinary(f"RETR {name}", sink)
-        files[name] = buf.getvalue()
+        if name:
+            files[name] = ftp_download(ftp, name)
     ftp.quit()
     return names, files
 
@@ -193,6 +212,230 @@ def check(kind: str, doc: dict[str, Any]) -> list[str]:
     return errors
 
 
+# --- Mode structure (--schema) ------------------------------------------------
+#
+# Sert à adapter l'import quand Demos Kratos change de format : décrit la forme
+# des exports (chemins, types, taux de présence) sans en afficher le contenu,
+# et la confronte aux champs que lit la RPC dk_import (format version 1).
+
+# Champs de chaque élément lus par dk_import (version 1). À tenir à jour avec
+# la RPC : c'est la référence de la comparaison.
+V1_FIELDS: dict[str, dict[str, tuple[str, ...]]] = {
+    "programmes": {
+        "themes[]": ("id", "slug", "label", "order", "url"),
+        "candidates[]": ("id", "slug", "fullName", "party", "shortBio", "officialSiteUrl",
+                         "photoUrl", "measureCount", "themeCounts", "url"),
+        "measures[]": ("id", "candidateId", "title", "description", "exactQuote", "sourceUrl",
+                       "url", "themeIds"),
+        "syntheses[]": ("candidateId", "scope", "themeId", "summary", "keyMeasureIds",
+                        "keyFigures", "url"),
+        "affinities[]": ("candidateAId", "candidateBId", "themeId", "distribution", "points",
+                         "commentary", "url"),
+    },
+    "match": {
+        "statements[]": ("id", "text", "theme", "order"),
+        "statements[].theme": ("id", "slug", "label"),
+        "candidates[]": ("id", "slug", "fullName", "party", "photoUrl", "url"),
+        "stances[]": ("statementId", "candidateId", "stance"),
+    },
+}
+META_FIELDS = ("format", "version", "generatedAt", "contentHash", "counts")
+
+# Valeurs affichées seulement pour les champs d'énumération : chaînes courtes,
+# peu de valeurs distinctes et répétées (stance, scope…). Le texte libre ne
+# remplit pas ces conditions ; les identifiants et URL sont exclus par leur nom
+# (id, …Id(s), …Url(s), url), car une référence peut avoir peu de valeurs.
+ENUM_MAX_DISTINCT = 8
+ENUM_MAX_LEN = 32
+# Nombre maximal de fichiers téléchargés par type pour retrouver une version
+# antérieure (≈ 6 Mo chacun pour programmes).
+SCHEMA_MAX_FILES = 8
+
+
+def _type_name(v: Any) -> str:
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, int):
+        return "int"
+    if isinstance(v, float):
+        return "float"
+    if isinstance(v, str):
+        return "str"
+    if isinstance(v, list):
+        return "list"
+    return "object"
+
+
+class _Field:
+    __slots__ = ("types", "present", "parents", "max_len", "values", "min", "max", "list_len")
+
+    def __init__(self) -> None:
+        self.types: Counter[str] = Counter()
+        self.present = 0   # occurrences du champ
+        self.parents = 0   # occurrences de l'objet qui le porte (pour le taux)
+        self.max_len = 0
+        self.values: Counter[str] = Counter()
+        self.min: float | None = None
+        self.max: float | None = None
+        self.list_len: tuple[int, int] | None = None
+
+
+def collect_schema(doc: Any) -> dict[str, _Field]:
+    """Chemin → statistiques. Un tableau donne le chemin `x[]` ; les champs
+    d'un objet ont pour taux de présence (présent / occurrences de l'objet)."""
+    fields: dict[str, _Field] = {}
+
+    def field(path: str) -> _Field:
+        f = fields.get(path)
+        if f is None:
+            f = fields[path] = _Field()
+        return f
+
+    def walk(v: Any, path: str) -> None:
+        f = field(path)
+        t = _type_name(v)
+        f.types[t] += 1
+        f.present += 1
+        if t == "object":
+            for k, child in v.items():
+                walk(child, f"{path}.{k}" if path else k)
+        elif t == "list":
+            n = len(v)
+            f.list_len = (n, n) if f.list_len is None else (min(f.list_len[0], n), max(f.list_len[1], n))
+            for child in v:
+                walk(child, f"{path}[]")
+        elif t == "str":
+            f.max_len = max(f.max_len, len(v))
+            if "\0" in f.values:
+                pass  # déjà écarté : pas une énumération
+            elif len(v) <= ENUM_MAX_LEN and (v in f.values or len(f.values) < ENUM_MAX_DISTINCT):
+                f.values[v] += 1
+            else:
+                f.values.clear()
+                f.values["\0"] = 1  # marqueur : pas une énumération
+        elif t in ("int", "float"):
+            f.min = v if f.min is None else min(f.min, v)
+            f.max = v if f.max is None else max(f.max, v)
+
+    walk(doc, "")
+    # Occurrences de l'objet parent, pour le taux de présence de chaque champ.
+    # Une clé contenant « . » brouille le chemin : son parent reste à 0.
+    for path, f in fields.items():
+        if not path or path.endswith("[]"):
+            continue
+        parent = fields.get(path.rsplit(".", 1)[0] if "." in path else "")
+        f.parents = parent.types["object"] if parent else 0
+    return fields
+
+
+def _is_reference(path: str) -> bool:
+    key = path.rsplit(".", 1)[-1].rstrip("[]")
+    return key in ("id", "ids", "url", "urls") or key.endswith(("Id", "Ids", "Url", "Urls"))
+
+
+def _is_enum(f: _Field) -> bool:
+    if "\0" in f.values or not f.values:
+        return False
+    total = sum(f.values.values())
+    return total > len(f.values)  # valeurs répétées : pas des identifiants
+
+
+def describe_schema(fields: dict[str, _Field]) -> list[str]:
+    lines = []
+    for path in sorted(p for p in fields if p):
+        f = fields[path]
+        types = "|".join(f"{t}" if n == f.present else f"{t}×{n}" for t, n in f.types.most_common())
+        rate = "" if path.endswith("[]") else f"  {f.present}/{f.parents}"
+        extra = ""
+        if f.list_len is not None:
+            extra += f"  taille {f.list_len[0]}–{f.list_len[1]}"
+        if f.min is not None:
+            extra += f"  {f.min}–{f.max}"
+        if "str" in f.types:
+            extra += f"  long. ≤ {f.max_len}"
+            if _is_enum(f) and not _is_reference(path):
+                extra += "  valeurs " + ", ".join(f"{v!r}×{n}" for v, n in sorted(f.values.items()))
+        lines.append(f"  {path:<40} {types}{rate}{extra}")
+    return lines
+
+
+def compare_to_v1(kind: str, fields: dict[str, _Field]) -> list[str]:
+    """Écarts entre l'export et les champs lus par dk_import (version 1)."""
+    out: list[str] = []
+    meta = {p.split(".", 1)[1] for p in fields if p.startswith("meta.") and p.count(".") == 1}
+    missing = [k for k in META_FIELDS if k not in meta]
+    if missing:
+        out.append(f"  meta : absents {', '.join(missing)}")
+    if meta - set(META_FIELDS):
+        out.append(f"  meta : nouveaux {', '.join(sorted(meta - set(META_FIELDS)))}")
+    for obj, used in V1_FIELDS[kind].items():
+        if obj not in fields:
+            out.append(f"  {obj} : ABSENT")
+            continue
+        n = fields[obj].types["object"]
+        present = {p[len(obj) + 1:] for p in fields if p.startswith(obj + ".") and "." not in p[len(obj) + 1:]
+                   and "[" not in p[len(obj) + 1:]}
+        partial = [f"{k} ({fields[f'{obj}.{k}'].present}/{n})" for k in used
+                   if k in present and fields[f"{obj}.{k}"].present < n]
+        gone = [k for k in used if k not in present]
+        new = sorted(present - set(used))
+        if gone:
+            out.append(f"  {obj} : absents {', '.join(gone)}")
+        if partial:
+            out.append(f"  {obj} : partiels {', '.join(partial)}")
+        if new:
+            out.append(f"  {obj} : nouveaux {', '.join(new)}")
+    top = {p.split(".")[0].split("[")[0] for p in fields if p}
+    known = {o.split("[")[0] for o in V1_FIELDS[kind]} | {"meta"}
+    if top - known:
+        out.append(f"  racine : nouveaux {', '.join(sorted(top - known))}")
+    return out or ["  aucun écart avec les champs lus par dk_import"]
+
+
+def schema_report(kind: str, name: str, raw: bytes) -> tuple[Any, list[str]]:
+    """(version, lignes du rapport) pour un fichier."""
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return None, [f"\n[{kind}] {name} — JSON illisible : {e}"]
+    meta = doc.get("meta") if isinstance(doc, dict) else None
+    version = meta.get("version") if isinstance(meta, dict) else None
+    fields = collect_schema(doc)
+    lines = [f"\n[{kind}] {name} — {len(raw):,} octets — version {version!r}", "  Structure :"]
+    lines += describe_schema(fields)
+    lines.append(f"  Comparaison avec les champs lus par dk_import (version {SUPPORTED_VERSION}) :")
+    lines += compare_to_v1(kind, fields)
+    return version, lines
+
+
+def run_schema(names: list[str], download) -> int:
+    """Décrit, pour chaque type, le dernier fichier et le plus récent de chaque
+    version antérieure (en remontant jusqu'à la version supportée)."""
+    status = 0
+    for kind, (prefix, _) in KINDS.items():
+        candidates = sorted((n for n in names if n.startswith(prefix) and n.endswith(".json")), reverse=True)
+        if not candidates:
+            print(f"\n[{kind}] aucun fichier {prefix}*.json")
+            status = 1
+            continue
+        seen: set[Any] = set()
+        for name in candidates[:SCHEMA_MAX_FILES]:
+            version, lines = schema_report(kind, name, download(name))
+            if version in seen:
+                continue
+            seen.add(version)
+            print("\n".join(lines))
+            if version == SUPPORTED_VERSION:
+                break
+        else:
+            if SUPPORTED_VERSION not in seen:
+                print(f"\n[{kind}] aucun fichier en version {SUPPORTED_VERSION} parmi les "
+                      f"{min(len(candidates), SCHEMA_MAX_FILES)} plus récents")
+    return status
+
+
 def latest_import(kind: str) -> tuple[str, str | None]:
     """État du dernier import de ce type en base : ("ok", hash), ("none", None)
     si jamais importé, ("absent", None) si la table n'existe pas encore,
@@ -241,7 +484,22 @@ def push_import(name: str, raw: bytes) -> dict[str, Any]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Contrôle (et import sur demande) de l'export Demos Kratos")
     ap.add_argument("--local-dir", help="lire les JSON dans ce dossier au lieu du FTP")
+    ap.add_argument("--schema", action="store_true",
+                    help="décrire seulement la structure des exports, sans contrôle ni import (aussi : DK_SCHEMA=1)")
     args = ap.parse_args()
+
+    if args.schema or os.environ.get("DK_SCHEMA") == "1":
+        print("Mode : STRUCTURE (aucune écriture, aucun contenu affiché)")
+        if args.local_dir:
+            def read(name: str) -> bytes:
+                with open(os.path.join(args.local_dir, name), "rb") as f:
+                    return f.read()
+            return run_schema(sorted(os.listdir(args.local_dir)), read)
+        ftp = ftp_connect(os.environ.get("DK_FTP_DIR"))
+        try:
+            return run_schema(ftp_list(ftp), lambda name: ftp_download(ftp, name))
+        finally:
+            ftp.quit()
 
     names, files = read_local(args.local_dir) if args.local_dir else fetch_ftp(os.environ.get("DK_FTP_DIR"))
     partial = [n for n in names if n.endswith(".part")]
