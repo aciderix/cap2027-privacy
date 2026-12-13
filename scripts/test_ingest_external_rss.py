@@ -108,6 +108,40 @@ class CanonicalizeTests(unittest.TestCase):
         self.assertEqual(rss.canonicalize_nitter_links(FEED, "", "autre.example"), FEED)
 
 
+class NormalizeGuidTests(unittest.TestCase):
+    def item(self, guid):
+        return b"<item><title>t</title><link>https://nitter.net/a/status/9#m</link>" + guid + b"</item>"
+
+    def test_url_guids_of_every_shape_become_the_post_id(self):
+        # Formes réellement stockées : hôtes divers, avec ou sans « #m ».
+        for raw in (b"https://nitter.net/ClaraEgger1/status/1863996314045878318#m",
+                    b"http://nitter.mizuki.st/ClaraEgger1/status/1863996314045878318#m",
+                    b"http://nitter.meowing.monster/ClaraEgger1/status/1863996314045878318",
+                    b"<![CDATA[https://nitter.net/ClaraEgger1/status/1863996314045878318#m]]>",
+                    b"  https://nitter.net/ClaraEgger1/status/1863996314045878318#m\n"):
+            out = rss.normalize_nitter_guids(self.item(b"<guid>" + raw + b"</guid>"))
+            self.assertIn(b"<guid>1863996314045878318</guid>", out, raw)
+
+    def test_permalink_flag_switches_to_false(self):
+        out = rss.normalize_nitter_guids(self.item(b'<guid isPermaLink="true">https://nitter.net/a/status/7#m</guid>'))
+        self.assertIn(b'<guid isPermaLink="false">7</guid>', out)
+        out = rss.normalize_nitter_guids(self.item(b"<guid isPermaLink='true'>https://nitter.net/a/status/7</guid>"))
+        self.assertIn(b'<guid isPermaLink="false">7</guid>', out)
+
+    def test_bare_ids_links_and_other_guids_are_untouched(self):
+        self.assertEqual(rss.normalize_nitter_guids(FEED), FEED)
+        for guid in (b"<guid>https://nitter.net/a/status/12/photo/1</guid>",
+                     b"<guid>https://nitter.net/a/b/status/12</guid>",  # pas une URL de post
+                     b"<guid>tag:example.org,2026:1</guid>"):
+            xml = self.item(guid)
+            self.assertEqual(rss.normalize_nitter_guids(xml), xml, guid)
+
+    def test_every_item_is_normalized(self):
+        xml = self.item(b"<guid>https://nitter.net/a/status/1#m</guid>") + self.item(b"<guid>http://x.st/a/status/2</guid>")
+        out = rss.normalize_nitter_guids(xml)
+        self.assertEqual(out.count(b"<guid>1</guid>") + out.count(b"<guid>2</guid>"), 2)
+
+
 class DiscoverTests(unittest.TestCase):
     def discover(self, payload):
         class Resp(io.BytesIO):
@@ -182,6 +216,18 @@ class FetchSourceTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("nitter.meowing.monster", pool.dead)
         self.assertEqual(pool.order[0], "nitter.mizuki.st")
+
+    def test_nitter_guids_are_normalized_but_press_feeds_untouched(self):
+        url_guid_feed = FEED.replace(b'<guid isPermaLink="false">21</guid>',
+                                     b"<guid>http://nitter.mizuki.st/MLP_officiel/status/21#m</guid>")
+        xml, _, _ = self.run_source(twitter(host="nitter.mizuki.st"), rss.NitterPool(["nitter.mizuki.st"]), {
+            "nitter.mizuki.st": [(url_guid_feed, "https://nitter.mizuki.st/MLP_officiel/rss")]})
+        self.assertIn(b"<guid>21</guid>", xml)
+        press = {"kind": "press", "slug": "p", "rss_url": "https://www.example.org/rss"}
+        press_feed = b"<rss><item><guid>https://x.example/a/status/5</guid></item></rss>"
+        xml, _, _ = self.run_source(press, rss.NitterPool([]), {
+            "www.example.org": [(press_feed, "https://www.example.org/rss")]})
+        self.assertEqual(xml, press_feed)
 
     def test_next_source_starts_with_working_instance(self):
         pool = rss.NitterPool(["a.example", "b.example"])

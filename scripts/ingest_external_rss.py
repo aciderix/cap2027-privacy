@@ -244,6 +244,27 @@ def canonicalize_nitter_links(xml: bytes, *hosts: str) -> bytes:
     return xml
 
 
+# <guid> d'un item nitter dont le contenu est l'URL d'un post. Selon l'instance
+# et l'ancienneté du post, nitter émet l'identifiant nu (« 21 ») ou une URL
+# dont l'hôte et le suffixe « #m » varient : sans normalisation, un même post
+# serait réinséré à chaque changement de forme (le dédoublonnage de
+# ingest-from-xml se fait sur (source, guid)).
+_NITTER_GUID_RE = re.compile(
+    rb"(<guid\b[^>]*>)\s*(?:<!\[CDATA\[)?\s*"
+    rb"https?://[^/<\s]+/[A-Za-z0-9_]{1,15}/status/(\d{1,25})(?:#m)?"
+    rb"\s*(?:\]\]>)?\s*(</guid>)")
+_PERMALINK_TRUE_RE = re.compile(rb"""isPermaLink\s*=\s*(["'])true\1""")
+
+
+def normalize_nitter_guids(xml: bytes) -> bytes:
+    """Ramène chaque <guid> d'URL de post à l'identifiant du post X, forme que
+    nitter émet déjà pour les posts récents. L'identifiant n'est plus un
+    lien : isPermaLink passe à false."""
+    def repl(m: re.Match[bytes]) -> bytes:
+        return _PERMALINK_TRUE_RE.sub(b'isPermaLink="false"', m.group(1)) + m.group(2) + m.group(3)
+    return _NITTER_GUID_RE.sub(repl, xml)
+
+
 def fetch_source(src: dict[str, Any], pool: NitterPool) -> tuple[bytes | None, list[str]]:
     """Flux d'une source : (XML, erreurs). Pour une source nitter, essaie
     chaque instance. Les URL qui ont répondu 429 sont retentées à la fin
@@ -284,6 +305,7 @@ def fetch_source(src: dict[str, Any], pool: NitterPool) -> tuple[bytes | None, l
             if nitter:
                 pool.succeeded(host)
                 data = canonicalize_nitter_links(data, host, urllib.parse.urlparse(final_url).hostname or "")
+                data = normalize_nitter_guids(data)
             print(f"  fetched {len(data):,} bytes")
             return data, errors
     return None, errors
