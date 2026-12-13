@@ -41,16 +41,18 @@ RSS_MAX_BYTES = 10 * 1024 * 1024  # 10 MB hard cap — reject unexpectedly large
 _PRIVATE_IP_PREFIXES = ("127.", "10.", "169.254.", "192.168.", "::1", "fc", "fd")
 
 # Instances nitter de repli pour les sources kind=twitter : si l'instance de
-# rss_url tombe (nitter.net : HTTP 410 depuis le 21/08/2026), on essaie les
-# suivantes dans l'ordre. Elles servent le même RSS (guid = id du post, liens
-# /status/<id>#m, images /pic/...). Garder "nitter." dans le nom d'hôte :
-# l'app réécrit ces URLs vers x.com / pbs.twimg.com via une regex sur
+# rss_url tombe, on essaie les suivantes dans l'ordre. Elles servent le même
+# RSS (guid = id du post, liens /status/<id>#m). Garder "nitter." dans le nom
+# d'hôte : l'app réécrit ces URLs vers x.com / pbs.twimg.com via une regex sur
 # "nitter." (src/lib/twitter.ts), déjà embarquée dans les APK publiés.
+#
+# État au 13/12/2026 : nitter.mizuki.st répond (redirection vers ruf.st, mais
+# les liens des posts restent en nitter.mizuki.st). Retirées car mortes :
+# nitter.meowing.monster et nitter.poast.org (plus de DNS), nitter.net
+# (HTTP 410 depuis le 21/08/2026), nitter.privacydev.net (connexion refusée).
+# Instances bénévoles, donc fragiles : solution provisoire.
 NITTER_MIRRORS = (
-    "nitter.meowing.monster",
-    "nitter.net",
-    "nitter.poast.org",
-    "nitter.privacydev.net",
+    "nitter.mizuki.st",
 )
 
 

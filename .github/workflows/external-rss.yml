@@ -43,6 +43,10 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Tests (sans réseau)
+        working-directory: scripts
+        run: python -m unittest discover -s . -p 'test_ingest_external_rss.py'
+
       - name: Run ingest
         env:
           # URL et clé publishable Supabase : publiques par nature (déjà dans
